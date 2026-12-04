@@ -1,0 +1,157 @@
+name: Build InkoGram APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Download Telegram-FOSS
+        run: git clone --depth 1 --recurse-submodules https://github.com/Telegram-FOSS-Team/Telegram-FOSS.git src
+
+      - name: Rebrand to InkoGram
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          pip install pillow numpy
+          python3 - <<'PY'
+          import os, re, glob
+          import numpy as np
+          from PIL import Image, ImageDraw
+          SRC = 'src'
+          APP_ID = 'com.inkogram.messenger'
+          NAME = 'InkoGram'
+          def rd(p): return open(p, encoding='utf-8').read()
+          def wr(p, s): open(p, 'w', encoding='utf-8').write(s)
+
+          for p in glob.glob(SRC + '/**/build.gradle*', recursive=True):
+              s = rd(p)
+              n = re.sub(r'(applicationId\s*=?\s*)["\'][^"\']+["\']', r'\1"' + APP_ID + '"', s)
+              if n != s:
+                  wr(p, n); print('applicationId:', p)
+
+          aid = os.environ.get('TG_API_ID', '').strip()
+          ahash = os.environ.get('TG_API_HASH', '').strip()
+          bv = glob.glob(SRC + '/**/BuildVars.java', recursive=True)
+          if bv and aid and ahash:
+              s = rd(bv[0])
+              s = re.sub(r'(APP_ID\s*=\s*)\d+', r'\g<1>' + aid, s)
+              s = re.sub(r'(APP_HASH\s*=\s*)"[^"]*"', r'\g<1>"' + ahash + '"', s)
+              wr(bv[0], s); print('API keys set')
+          else:
+              print('WARNING: TG_API_ID/TG_API_HASH missing, default keys used')
+
+          for p in glob.glob(SRC + '/**/res/values*/strings.xml', recursive=True):
+              s = rd(p)
+              n = re.sub(r'(<string name="AppName"[^>]*>)[^<]*(</string>)', r'\g<1>' + NAME + r'\g<2>', s)
+              if n != s: wr(p, n)
+
+          if os.path.exists('icon.png'):
+              a = np.asarray(Image.open('icon.png').convert('L')).astype(float)
+              bg = np.median(np.concatenate([a[:20, :20].ravel(), a[-20:, -20:].ravel()]))
+              al = np.clip((bg - a) / bg * 1.15, 0, 1)
+              ys, xs = np.where(al > 0.5)
+              al = al[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+              h, w = al.shape
+              mask = Image.fromarray((al * 255).astype('uint8'), 'L')
+              BG = (245, 245, 245)
+              def glyph(bw, bh):
+                  k = min(bw / w, bh / h)
+                  m = mask.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
+                  g = Image.new('RGBA', m.size, (10, 10, 10, 0)); g.putalpha(m); return g
+              def center(c, g): c.alpha_composite(g, ((c.width - g.width) // 2, (c.height - g.height) // 2))
+              dens = {'mdpi': 1, 'hdpi': 1.5, 'xhdpi': 2, 'xxhdpi': 3, 'xxxhdpi': 4}
+              roots = set()
+              for d in glob.glob(SRC + '/**/mipmap-*', recursive=True):
+                  if os.path.isdir(d) and any(f.startswith('ic_launcher') for f in os.listdir(d)):
+                      roots.add(os.path.dirname(d))
+              xml = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                     '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                     '    <background android:drawable="@mipmap/inko_icon_bg"/>\n'
+                     '    <foreground android:drawable="@mipmap/inko_icon_fg"/>\n'
+                     '</adaptive-icon>\n')
+              for root in roots:
+                  for d in glob.glob(root + '/mipmap-*'):
+                      for f in os.listdir(d):
+                          if os.path.splitext(f)[0] in ('ic_launcher', 'ic_launcher_round'):
+                              os.remove(os.path.join(d, f))
+                  for dn, f in dens.items():
+                      p = root + '/mipmap-' + dn; os.makedirs(p, exist_ok=True)
+                      S = round(48 * f)
+                      sq = Image.new('RGBA', (S, S), BG + (255,)); center(sq, glyph(S * .66, S * .66))
+                      r = Image.new('L', (S, S), 0); ImageDraw.Draw(r).rounded_rectangle([0, 0, S - 1, S - 1], radius=S * .22, fill=255)
+                      sq.putalpha(r); sq.save(p + '/ic_launcher.png')
+                      rc = Image.new('RGBA', (S, S), BG + (255,)); center(rc, glyph(S * .58, S * .58))
+                      c = Image.new('L', (S, S), 0); ImageDraw.Draw(c).ellipse([0, 0, S - 1, S - 1], fill=255)
+                      rc.putalpha(c); rc.save(p + '/ic_launcher_round.png')
+                      A = round(108 * f)
+                      fg = Image.new('RGBA', (A, A), (0, 0, 0, 0)); center(fg, glyph(A * .46, A * .46)); fg.save(p + '/inko_icon_fg.png')
+                      Image.new('RGB', (A, A), BG).save(p + '/inko_icon_bg.png')
+                  p = root + '/mipmap-anydpi-v26'; os.makedirs(p, exist_ok=True)
+                  wr(p + '/ic_launcher.xml', xml); wr(p + '/ic_launcher_round.xml', xml)
+                  print('icons ->', root)
+          else:
+              print('WARNING: icon.png not found, icon not changed')
+          PY
+
+      - name: Build APK
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g"
+
+      - name: Sign APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_NAME: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          KS="$RUNNER_TEMP/inko.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            export KS_PASS="$KEYSTORE_PASSWORD" KEY_PASS="$KEY_PASSWORD" ALIAS="$KEY_ALIAS_NAME"
+          else
+            export KS_PASS=inkogram123 KEY_PASS=inkogram123 ALIAS=inko
+            keytool -genkeypair -keystore "$KS" -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=InkoGram"
+          fi
+          mkdir -p out tmp
+          find src -path '*outputs/apk*' -name '*.apk' | while read -r f; do
+            name="InkoGram-$(basename "$f" .apk | sed 's/-unsigned//')"
+            "$BT/zipalign" -f -p 4 "$f" "tmp/$name.apk"
+            "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$ALIAS" \
+              --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out "out/$name.apk" "tmp/$name.apk"
+          done
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InkoGram-apk
+          path: out/*.apk
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: InkoGram build ${{ github.run_number }}
+          files: out/*.apk
